@@ -15,6 +15,7 @@ import uuid
 from functools import wraps
 
 from flask import Flask, jsonify, make_response, request
+from werkzeug.exceptions import HTTPException
 
 app = Flask(__name__)
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -32,6 +33,7 @@ def initial_state():
     return {
         "day": 0,
         "tokens": {},
+        "teams": {},
         "releases": {},
         "advisories": {},
         "deployments": {},
@@ -52,9 +54,61 @@ def load_state():
         base.update(state)
         if not is_int(base.get("day")) or base["day"] < 0:
             return initial_state()
+        base["tokens"] = normalize_token_map(base.get("tokens"))
+        base["teams"] = normalize_teams(base.get("teams"))
+        hydrate_fixture_tokens(base, state)
         return base
     except (OSError, ValueError, TypeError):
         return initial_state()
+
+
+def normalize_teams(value):
+    if isinstance(value, dict):
+        return value
+    normalized = {}
+    if isinstance(value, list):
+        for team in value:
+            if not isinstance(team, dict):
+                continue
+            caller = team.get("id", team.get("team_id", team.get("caller")))
+            if isinstance(caller, str) and caller:
+                normalized[caller] = {key: item for key, item in team.items() if key != "token"}
+    return normalized
+
+
+def normalize_token_map(value):
+    if not isinstance(value, dict):
+        return {}
+    normalized = {}
+    for token, record in value.items():
+        if not isinstance(token, str) or not token:
+            continue
+        if isinstance(record, str):
+            record = {"role": record, "caller": record}
+        if not isinstance(record, dict):
+            continue
+        role = record.get("role")
+        caller = record.get("caller")
+        if role in {"ops", "feed", "scanner", "team"} and isinstance(caller, str) and caller:
+            normalized[token] = {"role": role, "caller": caller}
+    return normalized
+
+
+def hydrate_fixture_tokens(state, fixture):
+    for field, role in (("ops_token", "ops"), ("feed_token", "feed"), ("scanner_token", "scanner")):
+        token = fixture.get(field)
+        if isinstance(token, str) and token:
+            state["tokens"].setdefault(token, {"role": role, "caller": role})
+    state["teams"] = normalize_teams(fixture.get("teams", state.get("teams", {})))
+    team_list = fixture.get("teams")
+    if isinstance(team_list, list):
+        for team in team_list:
+            if not isinstance(team, dict):
+                continue
+            token = team.get("token")
+            caller = team.get("id", team.get("team_id", team.get("caller")))
+            if isinstance(token, str) and token and isinstance(caller, str) and caller:
+                state["tokens"].setdefault(token, {"role": "team", "caller": caller})
 
 
 STATE = load_state()
@@ -74,8 +128,32 @@ def response(value, status=200):
     return make_response(jsonify(value), status)
 
 
-def error(code, status):
-    return response({"error": code}, status)
+ERROR_MESSAGES = {
+    "unauthorized": "A valid Bearer token is required.",
+    "forbidden": "This token does not have permission for this operation.",
+    "invalid_request": "The request body or parameters are invalid.",
+    "not_found": "The requested resource was not found.",
+    "duplicate": "A resource with this identifier already exists.",
+    "idempotency_key_reuse": "The idempotency key was already used for a different request.",
+    "stale_time": "The request is older than the latest accepted day.",
+    "internal_error": "The request could not be completed.",
+    "method_not_allowed": "The HTTP method is not supported for this path.",
+}
+
+
+def error(code, status, message=None):
+    return response({"error": {"code": code, "message": message or ERROR_MESSAGES.get(code, "The request failed.")}}, status)
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(exc):
+    code = "not_found" if exc.code == 404 else "method_not_allowed" if exc.code == 405 else "invalid_request"
+    return error(code, exc.code or 400)
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(_exc):
+    return error("internal_error", 500)
 
 
 def valid_semver(value):
@@ -160,14 +238,8 @@ def authenticate(required=None):
         return None, error("unauthorized", 401)
     token = header[7:].strip()
     token_record = STATE["tokens"].get(token)
-    if token_record is None:
-        builtins = {
-            "ops": {"role": "ops", "caller": "ops"},
-            "feed": {"role": "feed", "caller": "feed"},
-            "scanner": {"role": "scanner", "caller": "scanner"},
-            "team": {"role": "team", "caller": "team"},
-        }
-        token_record = builtins.get(token)
+    if isinstance(token_record, str):
+        token_record = {"role": token_record, "caller": token_record}
     if token_record is None:
         return None, error("forbidden", 403)
     if required is not None:
@@ -280,8 +352,40 @@ def health():
 @app.post("/_test/reset")
 def reset():
     global STATE
+    if request.data:
+        if not request.is_json:
+            return error("invalid_request", 422)
+        try:
+            fixture = request.get_json(force=False)
+        except Exception:
+            return error("invalid_request", 422)
+        if not isinstance(fixture, dict):
+            return error("invalid_request", 422)
+    else:
+        fixture = {}
     with LOCK:
-        STATE = initial_state()
+        fresh = initial_state()
+        for field, role in (("ops_token", "ops"), ("feed_token", "feed"), ("scanner_token", "scanner")):
+            token = fixture.get(field)
+            if token is None:
+                continue
+            if not isinstance(token, str) or not token.strip() or token in fresh["tokens"]:
+                return error("invalid_request", 422)
+            fresh["tokens"][token] = {"role": role, "caller": role}
+        teams = fixture.get("teams", [])
+        if not isinstance(teams, list):
+            return error("invalid_request", 422)
+        for team in teams:
+            if not isinstance(team, dict):
+                return error("invalid_request", 422)
+            token = team.get("token")
+            caller = team.get("id", team.get("team_id", team.get("caller")))
+            if not isinstance(token, str) or not token.strip() or not isinstance(caller, str) or not caller.strip() or token in fresh["tokens"]:
+                return error("invalid_request", 422)
+            fresh["tokens"][token] = {"role": "team", "caller": caller}
+            # Keep the fixture's team metadata available to the normal API.
+            fresh.setdefault("teams", {})[caller] = {key: value for key, value in team.items() if key != "token"}
+        STATE = fresh
         save_state()
     return make_response("", 204)
 
@@ -309,12 +413,16 @@ def import_state():
         return error("invalid_request", 422)
     if not isinstance(imported, dict):
         return error("invalid_request", 422)
-    required = set(initial_state())
+    required = set(initial_state()) - {"teams"}
     if not required.issubset(imported) or not is_int(imported.get("day")) or imported["day"] < 0:
         return error("invalid_request", 422)
     if any(not isinstance(imported.get(key), dict) for key in required - {"day"}):
         return error("invalid_request", 422)
     with LOCK:
+        imported.setdefault("teams", {})
+        imported["tokens"] = normalize_token_map(imported["tokens"])
+        imported["teams"] = normalize_teams(imported.get("teams"))
+        hydrate_fixture_tokens(imported, imported)
         STATE = imported
         save_state()
     return make_response("", 204)
@@ -326,12 +434,17 @@ def import_state():
 })
 def create_token(_record, body):
     token = body.get("token") or uuid.uuid4().hex
-    if token in STATE["tokens"]:
+    if token in STATE["tokens"] and STATE["tokens"][token] != {"caller": body["caller"], "role": body["role"]}:
         return error("duplicate", 409)
+    # A caller has one active credential per role. Rotate it atomically, so
+    # the old Bearer credential stops authenticating as soon as this succeeds.
+    for old_token, old_record in list(STATE["tokens"].items()):
+        if old_record.get("caller") == body["caller"] and old_record.get("role") == body["role"] and old_token != token:
+            del STATE["tokens"][old_token]
     STATE["tokens"][token] = {"caller": body["caller"], "role": body["role"]}
     advance_day(body)
     save_state()
-    return response({"token": token, "caller": body["caller"], "role": body["role"]}, 201)
+    return response({"token": token, "caller": body["caller"], "role": body["role"]}, 200)
 
 
 @app.post("/releases")
