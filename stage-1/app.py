@@ -277,7 +277,7 @@ def string_value(value):
 
 
 def token_role(value):
-    return value in {"ops", "feed", "scanner", "team"}
+    return isinstance(value, str) and value in {"ops", "feed", "scanner", "team"}
 
 
 def any_value(_value):
