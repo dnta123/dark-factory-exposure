@@ -167,7 +167,6 @@ class Store:
 
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
@@ -175,6 +174,7 @@ class Store:
         with DB_LOCK:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("BEGIN IMMEDIATE;")
                 conn.execute("CREATE TABLE IF NOT EXISTS state_blob (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL);")
                 row = conn.execute("SELECT payload FROM state_blob WHERE id = 1").fetchone()
@@ -438,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                     if err:
                         self._send_json(*err)
                         return
-                    aid = path[len("/advisories/"):]
+                    aid = urllib.parse.unquote(path[len("/advisories/"):])
                     if not ID_RE.fullmatch(aid) or aid not in state["advisories"]:
                         self._send_json(404, err_payload("not_found", "Advisory not found."))
                         return
@@ -450,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
                     if err:
                         self._send_json(*err)
                         return
-                    did = path[len("/deployments/"):]
+                    did = urllib.parse.unquote(path[len("/deployments/"):])
                     dep = state["deployments"].get(did)
                     if dep is None:
                         self._send_json(404, err_payload("not_found", "Deployment not found."))
@@ -582,15 +582,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif path.startswith("/advisories/") and path.endswith("/exploited"):
                     allowed_roles = {"feed"}
                     kind = "exploited"
-                    target_id = path[len("/advisories/"):-len("/exploited")]
+                    target_id = urllib.parse.unquote(path[len("/advisories/"):-len("/exploited")])
                 elif path.startswith("/deployments/") and path.endswith("/scans"):
                     allowed_roles = {"scanner"}
                     kind = "scans"
-                    target_id = path[len("/deployments/"):-len("/scans")]
+                    target_id = urllib.parse.unquote(path[len("/deployments/"):-len("/scans")])
                 elif path.startswith("/deployments/") and path.endswith("/changes"):
                     allowed_roles = {"ops"}
                     kind = "changes"
-                    target_id = path[len("/deployments/"):-len("/changes")]
+                    target_id = urllib.parse.unquote(path[len("/deployments/"):-len("/changes")])
                 else:
                     conn.execute("ROLLBACK;")
                     self._send_json(404, err_payload("not_found", "Endpoint not found."))
@@ -630,7 +630,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
                 # 5. Idempotency replay (before stale_time)
-                body_hash = hashlib.sha256(raw_body).hexdigest()
+                body_hash = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
                 ck = f"{caller_key_of(auth)}\0{idem_key}"
                 prev = state["idempotency"].get(ck)
                 if prev is not None:
