@@ -56,6 +56,7 @@ def load_state():
             return initial_state()
         base["tokens"] = normalize_token_map(base.get("tokens"))
         base["teams"] = normalize_teams(base.get("teams"))
+        base["deployments"] = normalize_deployments(base.get("deployments"))
         hydrate_fixture_tokens(base, state)
         return base
     except (OSError, ValueError, TypeError):
@@ -76,6 +77,29 @@ def normalize_teams(value):
     return normalized
 
 
+def normalize_deployments(value):
+    normalized = {}
+    if isinstance(value, dict):
+        entries = value.items()
+    elif isinstance(value, list):
+        entries = ((None, deployment) for deployment in value)
+    else:
+        return normalized
+    for supplied_id, deployment in entries:
+        if not isinstance(deployment, dict):
+            continue
+        deployment_id = deployment.get("id", supplied_id)
+        if not isinstance(deployment_id, str) or not deployment_id:
+            continue
+        record = dict(deployment)
+        record["id"] = deployment_id
+        if "team" not in record and isinstance(record.get("team_id"), str):
+            record["team"] = record["team_id"]
+        record.setdefault("scans", [])
+        normalized[deployment_id] = record
+    return normalized
+
+
 def normalize_token_map(value):
     if not isinstance(value, dict):
         return {}
@@ -89,7 +113,7 @@ def normalize_token_map(value):
             continue
         role = record.get("role")
         caller = record.get("caller")
-        if role in {"ops", "feed", "scanner", "team"} and isinstance(caller, str) and caller:
+        if isinstance(role, str) and role in {"ops", "feed", "scanner", "team"} and isinstance(caller, str) and caller:
             normalized[token] = {"role": role, "caller": caller}
     return normalized
 
@@ -131,7 +155,7 @@ def response(value, status=200):
 ERROR_MESSAGES = {
     "unauthorized": "A valid Bearer token is required.",
     "forbidden": "This token does not have permission for this operation.",
-    "invalid_request": "The request body or parameters are invalid.",
+    "validation_failed": "The request body or parameters are invalid.",
     "not_found": "The requested resource was not found.",
     "duplicate": "A resource with this identifier already exists.",
     "idempotency_key_reuse": "The idempotency key was already used for a different request.",
@@ -147,7 +171,7 @@ def error(code, status, message=None):
 
 @app.errorhandler(HTTPException)
 def handle_http_error(exc):
-    code = "not_found" if exc.code == 404 else "method_not_allowed" if exc.code == 405 else "invalid_request"
+    code = "not_found" if exc.code == 404 else "method_not_allowed" if exc.code == 405 else "validation_failed"
     return error(code, exc.code or 400)
 
 
@@ -251,29 +275,33 @@ def authenticate(required=None):
 
 def read_body(allowed, required=(), types=None):
     if not request.is_json:
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     try:
         body = request.get_json(force=False)
     except Exception:
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     if not isinstance(body, dict):
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     if any(name not in allowed for name in body):
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     if any(name not in body for name in required):
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     for name, check in (types or {}).items():
         if name in body and not check(body[name]):
-            return None, error("invalid_request", 422)
+            return None, error("validation_failed", 422)
     if "day" in body and (not is_int(body["day"]) or body["day"] < 0):
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     if "stale_time" in body and (not is_int(body["stale_time"]) or body["stale_time"] < 0):
-        return None, error("invalid_request", 422)
+        return None, error("validation_failed", 422)
     return body, None
 
 
 def string_value(value):
     return isinstance(value, str) and bool(value)
+
+
+def list_value(value):
+    return isinstance(value, list)
 
 
 def token_role(value):
@@ -294,7 +322,7 @@ def advance_day(body):
         STATE["day"] = day
 
 
-def mutation(role, allowed, required=(), types=None, path_check=None):
+def mutation(role, allowed, required=(), types=None, path_check=None, body_check=None):
     """Apply the public validation sequence before executing a state change."""
     def decorate(handler):
         @wraps(handler)
@@ -310,9 +338,11 @@ def mutation(role, allowed, required=(), types=None, path_check=None):
                 body, failed = read_body(allowed, required, types)
                 if failed:
                     return failed
+                if body_check is not None and not body_check(body):
+                    return error("validation_failed", 422)
                 key = request.headers.get("Idempotency-Key")
                 if key is not None and not 1 <= len(key) <= 200:
-                    return error("invalid_request", 422)
+                    return error("validation_failed", 422)
                 signature = hashlib.sha256(
                     request.path.encode("utf-8") + b"\0" + (request.get_data(cache=True) or b"")
                 ).hexdigest()
@@ -354,13 +384,13 @@ def reset():
     global STATE
     if request.data:
         if not request.is_json:
-            return error("invalid_request", 422)
+            return error("validation_failed", 422)
         try:
             fixture = request.get_json(force=False)
         except Exception:
-            return error("invalid_request", 422)
+            return error("validation_failed", 422)
         if not isinstance(fixture, dict):
-            return error("invalid_request", 422)
+            return error("validation_failed", 422)
     else:
         fixture = {}
     with LOCK:
@@ -370,21 +400,33 @@ def reset():
             if token is None:
                 continue
             if not isinstance(token, str) or not token.strip() or token in fresh["tokens"]:
-                return error("invalid_request", 422)
+                return error("validation_failed", 422)
             fresh["tokens"][token] = {"role": role, "caller": role}
         teams = fixture.get("teams", [])
-        if not isinstance(teams, list):
-            return error("invalid_request", 422)
-        for team in teams:
+        if isinstance(teams, list):
+            team_entries = ((None, team) for team in teams)
+        elif isinstance(teams, dict):
+            team_entries = teams.items()
+        else:
+            return error("validation_failed", 422)
+        for supplied_id, team in team_entries:
             if not isinstance(team, dict):
-                return error("invalid_request", 422)
+                return error("validation_failed", 422)
             token = team.get("token")
-            caller = team.get("id", team.get("team_id", team.get("caller")))
-            if not isinstance(token, str) or not token.strip() or not isinstance(caller, str) or not caller.strip() or token in fresh["tokens"]:
-                return error("invalid_request", 422)
-            fresh["tokens"][token] = {"role": "team", "caller": caller}
-            # Keep the fixture's team metadata available to the normal API.
+            caller = team.get("id", team.get("team_id", team.get("caller", supplied_id)))
+            if not isinstance(caller, str) or not caller.strip():
+                return error("validation_failed", 422)
+            if token is not None:
+                if not isinstance(token, str) or not token.strip() or token in fresh["tokens"]:
+                    return error("validation_failed", 422)
+                fresh["tokens"][token] = {"role": "team", "caller": caller}
             fresh.setdefault("teams", {})[caller] = {key: value for key, value in team.items() if key != "token"}
+        deployments = fixture.get("deployments", [])
+        normalized_deployments = normalize_deployments(deployments)
+        expected_count = len(deployments) if isinstance(deployments, (list, dict)) else -1
+        if expected_count < 0 or len(normalized_deployments) != expected_count:
+            return error("validation_failed", 422)
+        fresh["deployments"] = normalized_deployments
         STATE = fresh
         save_state()
     return make_response("", 204)
@@ -406,32 +448,50 @@ def import_state():
     if failed:
         return failed
     if not request.is_json:
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     try:
         imported = request.get_json(force=False)
     except Exception:
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     if not isinstance(imported, dict):
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     required = set(initial_state()) - {"teams"}
     if not required.issubset(imported) or not is_int(imported.get("day")) or imported["day"] < 0:
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     if any(not isinstance(imported.get(key), dict) for key in required - {"day"}):
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     with LOCK:
         imported.setdefault("teams", {})
         imported["tokens"] = normalize_token_map(imported["tokens"])
         imported["teams"] = normalize_teams(imported.get("teams"))
+        imported["deployments"] = normalize_deployments(imported.get("deployments"))
         hydrate_fixture_tokens(imported, imported)
         STATE = imported
         save_state()
     return make_response("", 204)
 
 
+def normalize_token_request(body):
+    caller = body.get("caller")
+    team_id = body.get("team_id")
+    if caller is not None and team_id is not None and caller != team_id:
+        return False
+    if caller is None:
+        if team_id is not None:
+            body["caller"] = team_id
+        elif body.get("role") != "team":
+            # Preserve the established per-role caller when callers omit the
+            # optional field, so the documented feed replacement rotates it.
+            body["caller"] = body.get("role")
+        else:
+            return False
+    return True
+
+
 @app.post("/tokens")
-@mutation("ops", {"caller", "role", "token", "day", "stale_time"}, ("caller", "role"), {
-    "caller": string_value, "role": token_role, "token": string_value,
-})
+@mutation("ops", {"caller", "team_id", "role", "token", "day", "stale_time"}, ("role",), {
+    "caller": string_value, "team_id": string_value, "role": token_role, "token": string_value,
+}, body_check=normalize_token_request)
 def create_token(_record, body):
     token = body.get("token") or uuid.uuid4().hex
     if token in STATE["tokens"] and STATE["tokens"][token] != {"caller": body["caller"], "role": body["role"]}:
@@ -448,14 +508,16 @@ def create_token(_record, body):
 
 
 @app.post("/releases")
-@mutation("feed", {"id", "name", "package", "version", "day", "stale_time"}, ("id", "version"), {
+@mutation("feed", {"id", "name", "package", "version", "day", "stale_time"}, ("package", "version"), {
     "id": string_value, "name": string_value, "package": string_value, "version": valid_semver,
 })
 def create_release(_record, body):
-    release_id = body["id"]
+    release_id = body.get("id", f"{body['package']}@{body['version']}")
     if release_id in STATE["releases"]:
         return error("duplicate", 409)
-    STATE["releases"][release_id] = dict(body)
+    release = dict(body)
+    release["id"] = release_id
+    STATE["releases"][release_id] = release
     advance_day(body)
     save_state()
     return response(STATE["releases"][release_id], 201)
@@ -626,16 +688,19 @@ def get_deployment(deployment_id):
 
 
 @app.post("/deployments/<deployment_id>/changes")
-@mutation("ops", {"version", "release_id", "team", "service", "day", "stale_time"}, types={
-    "version": valid_semver, "release_id": string_value, "team": string_value, "service": string_value,
+@mutation("ops", {"version", "release_id", "team", "team_id", "service", "day", "stale_time", "criticality", "windows"}, types={
+    "version": valid_semver, "release_id": string_value, "team": string_value, "team_id": string_value,
+    "service": string_value, "windows": list_value,
 }, path_check=new_deployment_path_check)
 def change_deployment(_record, body, deployment_id):
     deployment = STATE["deployments"].setdefault(deployment_id, {
         "id": deployment_id, "team": "", "service": "", "version": "0.0.0", "scans": [],
     })
-    for name in ("version", "release_id", "team", "service"):
+    for name in ("version", "release_id", "team", "team_id", "service", "criticality", "windows"):
         if name in body:
             deployment[name] = body[name]
+    if "team" not in body and "team_id" in body:
+        deployment["team"] = body["team_id"]
     advance_day(body)
     save_state()
     return response(deployment)
@@ -650,10 +715,10 @@ def list_exposures():
     after = request.args.get("after")
     raw_limit = request.args.get("limit", "100")
     if not raw_limit.isdecimal():
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     limit = int(raw_limit)
     if not 1 <= limit <= 1000:
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     with LOCK:
         items = list(STATE["exposures"].values())
         if deployment_id is not None:
@@ -681,7 +746,7 @@ def list_exposures():
 def create_plan(_record, body):
     slots = body["slots"]
     if not 1 <= slots <= MAX_PLAN_SLOTS:
-        return error("invalid_request", 422)
+        return error("validation_failed", 422)
     plan_id = body.get("id") or uuid.uuid4().hex
     if plan_id in STATE["plans"]:
         return error("duplicate", 409)
